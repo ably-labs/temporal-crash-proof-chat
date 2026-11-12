@@ -5,6 +5,8 @@
 // dependency, so every activity on the worker shares the pool's few connections. The pool is closed once the worker
 // has stopped, which waits for publishes still in flight. `AblyHttpPlugin` registers the `ably.*` activities that the
 // workflow's discrete Ably calls run as, with an Ably HTTP client of its own.
+//
+// The worker also reports the state of each pool connection, and drops or fails one when the page asks it to.
 
 import { fileURLToPath } from 'node:url';
 import { DefaultLogger, NativeConnection, Runtime, Worker } from '@temporalio/worker';
@@ -13,6 +15,7 @@ import { AblyHttpPlugin } from '@ably/pubsub-server/temporal';
 import { createActivities } from './activities.js';
 import { config } from './config.js';
 import { loseFirstResponse, loseFirstResponseInterceptor } from './failure-injection.js';
+import { keepChannelsOnReconnectingClients, openPool, PoolConnections } from './pool-connections.js';
 import type { SupervisorMessage, WorkerMessage } from './supervisor-messages.js';
 
 const name = process.env.WORKER_NAME ?? 'A';
@@ -23,10 +26,19 @@ function report(message: WorkerMessage) {
   process.send?.(message);
 }
 
+let connections: PoolConnections | undefined;
+
 process.on('message', (message: SupervisorMessage) => {
   if (message.type === 'lose-first-response') {
     loseFirstResponse.clear();
     for (const workflowId of message.workflowIds) loseFirstResponse.add(workflowId);
+  } else if (message.type === 'break-connection') {
+    try {
+      connections?.break(message.index, message.action);
+      console.log(`${tag} ${message.action === 'drop' ? 'dropped' : 'failed'} pool connection ${message.index}`);
+    } catch (err) {
+      console.error(`${tag} could not break pool connection ${message.index}:`, err instanceof Error ? err.message : err);
+    }
   }
 });
 
@@ -38,11 +50,14 @@ Runtime.install({ logger: new DefaultLogger('WARN') });
 // Appends keep Ably's default rollup, which delivers the appends published within 40ms as one. Without it, a burst of
 // tokens can exceed a connection's server-to-client message rate (100 a second on a sandbox app), and Ably drops
 // messages with a continuity loss on the channel.
-const pool = createRealtimeChannelPool(
-  { key: config.ablyKey, endpoint: config.ablyEndpoint },
-  { size: config.poolSize, failedRetryTimeout: 10_000 },
+const clientOptions = { key: config.ablyKey, endpoint: config.ablyEndpoint };
+const failedRetryTimeout = 10_000;
+const pool = createRealtimeChannelPool(clientOptions, { size: config.poolSize, failedRetryTimeout });
+keepChannelsOnReconnectingClients(pool);
+connections = new PoolConnections(await openPool(pool, clientOptions), failedRetryTimeout, (list) =>
+  report({ type: 'connections', connections: list }),
 );
-await pool.open();
+connections.report();
 report({ type: 'pool', state: 'open', size: config.poolSize });
 console.log(`${tag} channel pool open: ${config.poolSize} realtime connections`);
 

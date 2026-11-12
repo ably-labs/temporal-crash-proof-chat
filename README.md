@@ -62,6 +62,15 @@ pnpm start                  # forks workers A and B, and serves the UI on http:/
 5. **What Ably sees** shows attempt 1's messages greyed out, the retry's deletes highlighted, and still one `thinking` and one `complete` status.
 6. Press **Restart worker** to bring the killed worker back.
 
+### Breaking one pool connection
+
+Killing a worker shows Temporal recovering the reply. Breaking one of a worker's pool connections shows the pool recovering it, without Temporal noticing. Select a connection's dot on the streaming worker's card, then:
+
+- **Fail** gives the connection a fatal error. Its dot turns red, and the pool reconnects it 10 seconds later with a new connection ID. The appends it hadn't sent are rejected, and the reply carries on from another of the worker's connections, so the ring moves and the log shows the publisher change. When the text ends, AI Transport repairs it with one `message.update` holding the whole text. **What Temporal recorded** still shows a single `streamReply` attempt. If the failure hits a write that isn't an append, such as `finish-step`, AI Transport can't repair it, the activity fails, and Temporal retries it as it would after a crash.
+- **Drop** kills the connection's socket, as a network blip would. ably-js resumes it, usually within a few hundred milliseconds and with the same connection ID, and sends its unacknowledged appends again. **This currently corrupts the reply** (see Known gaps), which is why this branch waits for AITDR-040.
+
+The worker reaches the pool's clients and breaks a connection through ably-js internals, in `src/pool-connections.ts`. Only the trigger is fake: the recovery runs through ably-js's and the pool's own code.
+
 The **Failure injection** row applies to the workflow's plugin calls rather than the stream. With **Lose the first REST response** on, the first attempt at each status publish and the annotation reaches Ably, then fails as if its response was lost, so Temporal retries it. With idempotent publishing on, Ably discards the retry, so each status still arrives once. Turn off **Idempotent publishing** as well, and the statuses arrive twice.
 
 ## Checking it without a browser
@@ -73,7 +82,11 @@ pnpm verify                                         # the crash case
 pnpm verify --no-kill                               # a turn with no failure
 pnpm verify --lose-first-response                   # each status still arrives once
 pnpm verify --lose-first-response --no-idempotency  # each status arrives twice
+pnpm verify --fail-connection                       # fail the stream's pool connection instead
+pnpm verify --drop-connection                       # drop it instead (fails until AITDR-040)
 ```
+
+With `--fail-connection` or `--drop-connection`, it checks that the reply stayed one attempt, and that both the decoded text and the message Ably stores match the model's text.
 
 The crash case starts a turn, kills the worker running the stream once 15 text deltas have arrived, and checks the following:
 
@@ -96,12 +109,17 @@ The model's text differs between runs, so it checks structure and equality, not 
 | `src/supervisor.ts`, `src/main.ts` | Forks workers A and B, and kills or restarts one on request. |
 | `src/server.ts` | The web server: tokens, turns, a turn's activity attempts, and the workers. |
 | `src/failure-injection.ts` | The "lose the first REST response" interceptor. |
+| `src/pool-connections.ts` | Reports each pool connection's state, drops or fails one, and keeps a channel on a reconnecting connection. |
 | `web/` | The browser app. |
 | `src/sandbox.ts` | Creates a sandbox app, and replaces it when it expires. |
 | `scripts/verify.ts` | The headless check. |
 
 ## Known gaps
 
+- **Dropping a connection corrupts the reply.** After a drop, ably-js sends the appends Ably hadn't acknowledged again, and Ably applies some of them a second time, so text is repeated in the stored message and for every subscriber. One run lost text instead. This is a server-side problem, written up in "Streamed appends after a dropped connection"; the append precondition in AITDR-040 is meant to fix it. `pnpm verify --drop-connection` fails until then.
+- **The pool moves a channel off a reconnecting connection.** Then the appends that follow race the ones sent again after the resume, and the text arrives out of order. `src/pool-connections.ts` patches the pool to keep a channel on its connection while operations are in flight and the connection is only reconnecting. The fix belongs in the pool (ably-pubsub-js), after which the patch goes.
+- **The pool has no API for its connections.** The demo captures the pool's clients as it opens them, and breaks them through ably-js internals, which can change in any release.
+- **AI Transport's repair can arrive as a second copy of the text.** When appends failed partway through, the repair `message.update` doesn't extend the text the page has, and `vercelDecoder` hands it on as a delta holding the whole text. The page and `pnpm verify` treat that delta as a replacement. This should be handled in AI Transport.
 - **A message published after the last heartbeat isn't deleted.** Temporal throttles heartbeats (the worker sets the throttle to 500 ms), so a killed attempt's newest message may be missing from its last heartbeat. That message stays in the channel's history. The browser still ignores it by its `attempt` header, and `pnpm verify` reports how many there were.
 - **AI Transport's decoder decodes annotation summaries as content.** When the workflow annotates a retried reply, Ably delivers a `message.summary` carrying the whole message, and `vercelDecoder` hands it on as a text delta holding the whole text again (its core passes any action it doesn't know through). The demo ignores `message.summary` deliveries. This should be fixed in AI Transport.
 - **The retry pattern is demo code.** The attempt headers, deleting the earlier attempt and replacing the bubble aren't part of AI Transport. The AI Transport team should check that this matches where supersedence is heading (AITRFC-029).

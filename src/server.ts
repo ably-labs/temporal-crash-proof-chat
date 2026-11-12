@@ -1,6 +1,6 @@
 // The demo web server. It serves the browser app, issues Ably token requests to the browser (the API key never leaves
-// the server), starts chat turns with a Temporal client, reports each turn's activities from Temporal, and kills or
-// restarts the worker processes on request.
+// the server), starts chat turns with a Temporal client, reports each turn's activities from Temporal, kills or
+// restarts the worker processes on request, and drops or fails one of a worker's pool connections.
 
 import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
@@ -148,6 +148,15 @@ export async function startServer(supervisor: Supervisor) {
       }
       if (action === 'kill') supervisor.kill(name);
       else supervisor.start(name);
+      return json(res, 200, supervisor.list());
+    }
+
+    const connectionAction = /^\/api\/workers\/([^/]+)\/connections\/(\d+)\/(drop|fail)$/.exec(url.pathname);
+    if (req.method === 'POST' && connectionAction) {
+      const [, name, index, action] = connectionAction;
+      if (!supervisor.has(name) || !supervisor.breakConnection(name, Number(index), action as 'drop' | 'fail')) {
+        return json(res, 404, { error: `Worker ${name} isn't running, or has no connection ${index}` });
+      }
       return json(res, 200, supervisor.list());
     }
 

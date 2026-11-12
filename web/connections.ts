@@ -1,40 +1,46 @@
-// Which worker's pool connection published a message. The pool has no API that lists its connections, so the page
-// learns them from the reply's messages: each carries the `connectionId` it was published on and a `worker` header.
-// A worker's connections are numbered in the order the page first sees them.
+// Which worker's pool connection published a message. Each worker reports its pool's connections, numbered in the order
+// the pool opened them. A failed connection comes back with a new ID under the same number, so the map keeps every ID
+// it has seen, and messages published under an earlier ID keep their label.
 
 export class ConnectionMap {
-  private readonly byWorker = new Map<string, string[]>();
+  private readonly byId = new Map<string, { worker: string; index: number }>();
   private readonly listeners = new Set<() => void>();
 
-  /** Records that `worker` published on `connectionId`. */
-  record(worker: string, connectionId: string | undefined) {
-    if (!connectionId) return;
-    const connections = this.byWorker.get(worker) ?? [];
-    if (connections.includes(connectionId)) return;
-    connections.push(connectionId);
-    this.byWorker.set(worker, connections);
-    for (const listener of this.listeners) listener();
+  /** Records a worker's connections, as it reports them. */
+  update(worker: string, connections: { index: number; id?: string }[]) {
+    let changed = false;
+    for (const { index, id } of connections) {
+      if (!id || this.byId.has(id)) continue;
+      this.byId.set(id, { worker, index });
+      changed = true;
+    }
+    if (changed) for (const listener of this.listeners) listener();
   }
 
   /** Forgets a worker's connections, for when its process has restarted with a new pool. */
   reset(worker: string) {
-    this.byWorker.delete(worker);
+    for (const [id, found] of this.byId) if (found.worker === worker) this.byId.delete(id);
   }
 
-  /** The worker and 1-based connection number that published on `connectionId`. */
+  /** The worker and 1-based connection number of a connection ID. */
   find(connectionId: string | undefined): { worker: string; index: number } | undefined {
-    if (!connectionId) return undefined;
-    for (const [worker, connections] of this.byWorker) {
-      const index = connections.indexOf(connectionId);
-      if (index >= 0) return { worker, index: index + 1 };
-    }
-    return undefined;
+    return connectionId ? this.byId.get(connectionId) : undefined;
   }
 
   /** A short label such as `B·2`, for the log. */
   label(connectionId: string | undefined): string | undefined {
     const found = this.find(connectionId);
     return found && `${found.worker}·${found.index}`;
+  }
+
+  /**
+   * The connection that published a message. An append, update or delete carries the `connectionId` of the message it
+   * changes, not its own, so the publisher is read from the message ID, which a realtime client starts with its
+   * connection ID. A message whose ID doesn't start with a known connection falls back to its `connectionId`.
+   */
+  publisherOf(message: { id?: string; connectionId?: string }): string | undefined {
+    const prefix = message.id?.split(':')[0];
+    return prefix && this.byId.has(prefix) ? prefix : message.connectionId;
   }
 
   onChange(listener: () => void) {

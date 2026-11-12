@@ -4,6 +4,7 @@
 import { fork, type ChildProcess } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { WORKER_NAMES, type WorkerName } from './config.js';
+import type { ConnectionAction, ConnectionStatus } from './pool-connections.js';
 import type { SupervisorMessage, WorkerMessage } from './supervisor-messages.js';
 
 const WORKER_PATH = fileURLToPath(new URL('./worker.ts', import.meta.url));
@@ -23,6 +24,8 @@ export interface WorkerStatus {
   poolSize?: number;
   /** Whether the worker's channel pool is open. A killed worker's connections drop with its process. */
   poolOpen: boolean;
+  /** The pool's connections, while the worker is running. */
+  connections: ConnectionStatus[];
 }
 
 interface WorkerProcess {
@@ -37,7 +40,9 @@ export class Supervisor {
 
   constructor() {
     for (const name of WORKER_NAMES) {
-      this.workers.set(name, { status: { name, identity: `worker-${name}`, state: 'exited', poolOpen: false } });
+      this.workers.set(name, {
+        status: { name, identity: `worker-${name}`, state: 'exited', poolOpen: false, connections: [] },
+      });
     }
   }
 
@@ -47,7 +52,7 @@ export class Supervisor {
   }
 
   list(): WorkerStatus[] {
-    return [...this.workers.values()].map(({ status }) => ({ ...status }));
+    return [...this.workers.values()].map(({ status }) => ({ ...status, connections: [...status.connections] }));
   }
 
   has(name: string): name is WorkerName {
@@ -64,7 +69,7 @@ export class Supervisor {
       execArgv: ['--import', 'tsx'],
     });
     worker.child = child;
-    worker.status = { ...worker.status, state: 'starting', pid: child.pid, poolOpen: false };
+    worker.status = { ...worker.status, state: 'starting', pid: child.pid, poolOpen: false, connections: [] };
 
     child.on('message', (message: WorkerMessage) => {
       if (worker.child !== child) return;
@@ -74,6 +79,8 @@ export class Supervisor {
       } else if (message.type === 'pool') {
         worker.status.poolOpen = message.state === 'open';
         worker.status.poolSize = message.size;
+      } else if (message.type === 'connections') {
+        worker.status.connections = message.connections;
       }
     });
     child.on('exit', (code, signal) => {
@@ -84,6 +91,7 @@ export class Supervisor {
         state: worker.status.state === 'killed' ? 'killed' : 'exited',
         pid: undefined,
         poolOpen: false,
+        connections: [],
       };
       console.log(`[supervisor] worker ${name} exited (${signal ?? `code ${code}`})`);
     });
@@ -104,6 +112,18 @@ export class Supervisor {
 
   private send(child: ChildProcess, message: SupervisorMessage) {
     if (child.connected) child.send(message);
+  }
+
+  /**
+   * Drops or fails one of the worker's pool connections. Returns false if the worker isn't running or has no such
+   * connection.
+   */
+  breakConnection(name: WorkerName, index: number, action: ConnectionAction): boolean {
+    const worker = this.workers.get(name)!;
+    if (!worker.child || !worker.status.connections.some((connection) => connection.index === index)) return false;
+    this.send(worker.child, { type: 'break-connection', index, action });
+    console.log(`[supervisor] ${action === 'drop' ? 'dropping' : 'failing'} connection ${index} of worker ${name}`);
+    return true;
   }
 
   /** Kills the worker at once, as a crash would. */

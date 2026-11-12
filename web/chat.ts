@@ -5,10 +5,13 @@
 // drops the reply it was building, clears the bubble, and folds the new attempt into the same bubble. Late messages
 // from an earlier attempt, and the earlier attempt's messages that the retry left undeleted, are ignored by their
 // header.
+//
+// When a pool connection fails mid-reply, AI Transport repairs the text with one update carrying the whole text. If
+// that replaces the text rather than extending it, the card folds the attempt again with the repaired text.
 
 import { vercelAdaptor } from '@ably/ai-transport/vercel';
 import { readUIMessageStream, type UIMessage, type UIMessageChunk } from 'ai';
-import { STATUS_MESSAGE, type TurnStatus } from '../src/protocol.js';
+import { replacesContent, STATUS_MESSAGE, type TurnStatus } from '../src/protocol.js';
 import { badge, byId, el, postJson } from './dom.js';
 import { isSummary, replyHeadersOf, type ReplyDelivery, type Session } from './session.js';
 
@@ -35,6 +38,10 @@ interface ReplyView {
   worker?: string;
   /** The stream feeding the AI SDK's reducer for the attempt being shown. */
   stream?: ReadableStreamDefaultController<UIMessageChunk>;
+  /** The attempt's chunks so far, to fold it again when a repair replaces a part's text. */
+  chunks: UIMessageChunk[];
+  /** Counts the reducers started, so that a replaced one stops filling the bubble. */
+  fold: number;
   /** The reply as the reducer last built it. */
   message?: UIMessage;
   /** Settles once the reducer has folded the last chunk of the attempt being shown. */
@@ -102,7 +109,7 @@ export function createChat(session: Session, events: ChatEvents) {
       const bubble = el('div', { class: 'reply-bubble' });
       const caption = el('p', { class: 'reply-caption', attrs: { hidden: '' } });
       const root = el('div', { class: 'reply' }, badges, bubble, caption);
-      view = { replyId, root, bubble, badges, caption, attempt: 0, done: false };
+      view = { replyId, root, bubble, badges, caption, attempt: 0, chunks: [], fold: 0, done: false };
       replies.set(replyId, view);
       append(root);
       setBadges(view, 'Thinking', 'grey');
@@ -135,6 +142,7 @@ export function createChat(session: Session, events: ChatEvents) {
     }
     view.attempt = attempt;
     view.worker = worker;
+    view.chunks = [];
     view.message = undefined;
     view.bubble.textContent = '';
     view.root.classList.add('streaming');
@@ -149,20 +157,42 @@ export function createChat(session: Session, events: ChatEvents) {
       );
     }
 
+    startFold(view);
+  }
+
+  /** Starts a reducer for the view, fed with the attempt's chunks so far. Its output fills the bubble. */
+  function startFold(view: ReplyView) {
+    const fold = ++view.fold;
     const stream = new ReadableStream<UIMessageChunk>({
       start: (controller) => {
         view.stream = controller;
+        for (const chunk of view.chunks) controller.enqueue(chunk);
       },
     });
     view.folded = (async () => {
       const states = readUIMessageStream({ stream, onError: (error) => console.error('[reply]', error) });
       for await (const message of states) {
-        if (view.attempt !== attempt) return; // A later attempt replaced this one.
+        if (view.fold !== fold) return; // A later attempt, or a repaired fold, replaced this one.
         view.message = message;
         view.bubble.textContent = textOf(message);
         scrollToEnd();
       }
     })();
+  }
+
+  /**
+   * Replaces a part's deltas with a repair's whole text, at the place of its first delta, and folds the attempt again.
+   */
+  function replaceContent(view: ReplyView, repair: Extract<UIMessageChunk, { type: 'text-delta' | 'reasoning-delta' }>) {
+    const isPartDelta = (chunk: UIMessageChunk) => chunk.type === repair.type && 'id' in chunk && chunk.id === repair.id;
+    const first = view.chunks.findIndex(isPartDelta);
+    view.chunks = view.chunks.filter((chunk) => !isPartDelta(chunk));
+    view.chunks.splice(first >= 0 ? first : view.chunks.length, 0, repair);
+    if (view.stream) {
+      const stale = view.stream;
+      callStream(() => stale.close());
+    }
+    startFold(view);
   }
 
   decoder.onEvent(({ event, message }: ReplyDelivery) => {
@@ -177,9 +207,15 @@ export function createChat(session: Session, events: ChatEvents) {
     if (view.done || headers.attempt < view.attempt) return;
     if (headers.attempt > view.attempt) startAttempt(view, headers.attempt, headers.worker);
 
-    const stream = view.stream!;
-    callStream(() => stream.enqueue(event as UIMessageChunk));
-    if (event.type === 'finish') callStream(() => stream.close());
+    const chunk = event as UIMessageChunk;
+    if ((chunk.type === 'text-delta' || chunk.type === 'reasoning-delta') && replacesContent(chunk, message)) {
+      replaceContent(view, chunk);
+    } else {
+      view.chunks.push(chunk);
+      const stream = view.stream!;
+      callStream(() => stream.enqueue(chunk));
+    }
+    if (event.type === 'finish') callStream(() => view.stream!.close());
   });
 
   void channel.subscribe(STATUS_MESSAGE, (message) => {

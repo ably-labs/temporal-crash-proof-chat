@@ -1,6 +1,6 @@
 // What Ably sees: every message on the conversation's channel as the decoder hands it on, whether or not it decodes to
 // an AI Transport event, with counters above it. Each row shows the action, the AI Transport event, the attempt and
-// the pool connection that published it. Earlier attempts' rows are greyed, and the retry's deletes are highlighted.
+// the pool connection that published it, so a reply that moves to another connection shows it. Earlier attempts' rows are greyed, and the retry's deletes are highlighted.
 
 import { RETRIED_ANNOTATION, STATUS_MESSAGE, type TurnStatus } from '../src/protocol.js';
 import type { ConnectionMap } from './connections.js';
@@ -20,6 +20,8 @@ interface Row {
   action: HTMLElement;
   data: HTMLElement;
   conn: HTMLElement;
+  /** The connection that published the row's message. */
+  publisher?: string;
   /** The connection that published the row's message, while it is not yet known to belong to a worker. */
   unknownConnection?: string;
   serial?: string;
@@ -65,7 +67,7 @@ export function createAblyLog(session: Session, connections: ConnectionMap) {
     const label = connections.label(connectionId);
     const conn = el('span', { class: 'conn-label', text: label ?? (connectionId ? '?' : 'REST') });
     const root = el('div', { class: `log-row ${className}` }, actionEl, dataEl, conn);
-    const row: Row = { root, action: actionEl, data: dataEl, conn, appends: 0, ...extra };
+    const row: Row = { root, action: actionEl, data: dataEl, conn, publisher: connectionId, appends: 0, ...extra };
     if (connectionId && !label) row.unknownConnection = connectionId;
     rows.push(row);
     log.append(root);
@@ -103,15 +105,15 @@ export function createAblyLog(session: Session, connections: ConnectionMap) {
     if (action === 'message.delete') {
       deletes++;
       const of = message.serial ? serials.get(message.serial) : undefined;
-      addRow(action, `attempt ${of?.attempt ?? '?'} message, serial from its heartbeat`, message.connectionId, 'deleted');
+      addRow(action, `attempt ${of?.attempt ?? '?'} message, serial from its heartbeat`, connections.publisherOf(message), 'deleted');
     } else if (action === 'message.summary') {
       const retried = (message as { annotations?: { summary?: Record<string, unknown> } }).annotations?.summary?.[
         RETRIED_ANNOTATION
       ];
-      addRow(action, retried ? 'annotation · retried, on the reply' : 'annotation summary', message.connectionId, 'status');
+      addRow(action, retried ? 'annotation · retried, on the reply' : 'annotation summary', connections.publisherOf(message), 'status');
     } else if (message.name === STATUS_MESSAGE) {
       statuses++;
-      addRow(action, `agent.status: ${(message.data as TurnStatus).state}`, message.connectionId, 'status');
+      addRow(action, `agent.status: ${(message.data as TurnStatus).state}`, connections.publisherOf(message), 'status');
     } else if (event?.type === 'user-message') {
       addRow(action, 'ai · user-message', undefined, '');
       log.lastElementChild!.querySelector('.conn-label')!.textContent = 'you';
@@ -124,28 +126,33 @@ export function createAblyLog(session: Session, connections: ConnectionMap) {
         attempts.set(headers.replyId, headers.attempt);
       }
       const delta = event?.type === 'text-delta' ? ` ${quote(event.delta)}` : '';
-      const data = `ai · ${event?.type ?? '?'}${delta} · attempt ${headers.attempt}`;
+      const data =
+        action === 'message.update'
+          ? `ai · repair: the whole text, after appends failed · attempt ${headers.attempt}`
+          : `ai · ${event?.type ?? '?'}${delta} · attempt ${headers.attempt}`;
       const last = rows.at(-1);
       if (action === 'message.append') {
         appends++;
-        if (last && last.serial === message.serial && last.appends > 0) {
+        // Consecutive appends to a message share a row while they come from the same connection, so a reply that moves
+        // to another connection starts a new row.
+        if (last && last.serial === message.serial && last.appends > 0 && last.publisher === connections.publisherOf(message)) {
           last.appends++;
           last.action.textContent = `message.append ×${last.appends}`;
           last.data.textContent = data;
         } else {
-          addRow(action, data, message.connectionId, '', { ...headers, serial: message.serial, appends: 1 });
+          addRow(action, data, connections.publisherOf(message), '', { ...headers, serial: message.serial, appends: 1 });
         }
       } else {
-        addRow(action, data, message.connectionId, '', { ...headers, serial: message.serial });
+        addRow(action, data, connections.publisherOf(message), '', { ...headers, serial: message.serial });
       }
       markSuperseded(headers.replyId, attempts.get(headers.replyId)!);
     } else {
-      addRow(action, message.name ?? '', message.connectionId, '');
+      addRow(action, message.name ?? '', connections.publisherOf(message), '');
     }
     updateMetrics();
   });
-  // A retry's deletes arrive before the reply messages that identify the retrying worker's connection, so label them
-  // once it is known.
+  // A message can arrive before the page has polled the worker that published it for its connections, so label it once
+  // they are known.
   connections.onChange(() => {
     for (const row of rows) {
       const label = row.unknownConnection && connections.label(row.unknownConnection);

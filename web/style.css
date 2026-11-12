@@ -523,16 +523,74 @@ h3 {
 .conn {
   width: 10px;
   height: 10px;
+  padding: 0;
+  border: 0;
   border-radius: 50%;
   background: var(--border-strong);
+}
+
+button.conn {
+  cursor: pointer;
+  /* A larger target than the dot, without moving the dots apart. */
+  outline: 6px solid transparent;
+  outline-offset: -1px;
+}
+
+button.conn:focus-visible,
+.conn.selected {
+  outline: 2px solid var(--text-strong);
+  outline-offset: 3px;
 }
 
 .conn.open {
   background: var(--green);
 }
 
+.conn.reconnecting,
+.conn.recovered {
+  background: var(--yellow);
+}
+
+.conn.failed {
+  background: var(--red);
+}
+
 .conn.carrying {
   box-shadow: 0 0 0 3px var(--violet);
+}
+
+.conn-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.conn-controls[hidden],
+.pool-incident[hidden] {
+  display: none;
+}
+
+.conn-detail {
+  font-family: var(--mono);
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.button.small {
+  min-height: 28px;
+  padding: 0 10px;
+  font-size: 12px;
+}
+
+.pool-incident {
+  margin: 0;
+  font-size: 12px;
+  color: var(--yellow);
 }
 
 .worker .button {

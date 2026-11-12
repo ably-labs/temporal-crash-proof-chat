@@ -23,3 +23,16 @@ export interface RetriedAnnotation {
   attempts: number;
   worker: string;
 }
+
+/**
+ * Whether a decoded delta replaces its part's text rather than adding to it. AI Transport repairs a streamed message
+ * whose appends failed with one update carrying the whole text. Its decoder hands that update on as a delta holding only
+ * the new text when the update extends what was delivered, but as a delta holding the whole text when it doesn't, as
+ * when appends that failed are missing from the middle. Folded as a delta, that would repeat the text.
+ */
+export function replacesContent(
+  event: { type: string; delta?: unknown },
+  message: { action?: string; data?: unknown },
+): boolean {
+  return message.action === 'message.update' && 'delta' in event && event.delta === message.data;
+}

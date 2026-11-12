@@ -9,6 +9,10 @@
 // - `thinking` and `complete` each appear once
 // - the reply carries the "retried" annotation
 //
+// With --drop-connection or --fail-connection, it breaks the pool connection carrying the stream instead of killing
+// the worker, and checks that the pool carried the reply on in the same attempt: the decoded text and the message Ably
+// stores both match the activity's text, and Temporal didn't retry.
+//
 // The model's text differs between runs, so the checks compare structure and equality, not content.
 //
 //   pnpm verify                                          the crash case
@@ -16,15 +20,23 @@
 //   pnpm verify --lose-first-response                    also lose the first response of each plugin write: with idempotent
 //                                                        publishing, each status still arrives once
 //   pnpm verify --lose-first-response --no-idempotency   ...and without it, each status arrives twice
+//   pnpm verify --drop-connection                        drop the stream's pool connection, as a network blip would
+//   pnpm verify --fail-connection                        fail the stream's pool connection with a fatal error
 
 import { vercelAdaptor, vercelDecoder } from '@ably/ai-transport/vercel';
 import { createHttpClient, createRealtimeClient, type InboundMessage } from '@ably/pubsub-server';
 import { config } from '../src/config.js';
 import type { TurnDescription } from '../src/server.js';
-import { RETRIED_ANNOTATION, STATUS_MESSAGE, type TurnStatus } from '../src/protocol.js';
+import type { WorkerStatus } from '../src/supervisor.js';
+import { replacesContent, RETRIED_ANNOTATION, STATUS_MESSAGE, type TurnStatus } from '../src/protocol.js';
 import type { ChatTurnResult } from '../src/workflows.js';
 
-const kill = !process.argv.includes('--no-kill');
+const breakAction = process.argv.includes('--drop-connection')
+  ? 'drop'
+  : process.argv.includes('--fail-connection')
+    ? 'fail'
+    : undefined;
+const kill = !process.argv.includes('--no-kill') && !breakAction;
 const loseFirstResponse = process.argv.includes('--lose-first-response');
 const idempotentPublishing = !process.argv.includes('--no-idempotency');
 /** A lost response is retried, and only an idempotent retry is discarded by Ably. */
@@ -74,6 +86,13 @@ channel.on('update', (change) => {
 // The reply's text per attempt, as the decoder delivered it, and the statuses, as the channel delivered them.
 const textByAttempt = new Map<number, string>();
 const deltasByAttempt = new Map<number, number>();
+/**
+ * The connection that published each of attempt 1's text deltas, read from the message ID: an append carries the
+ * `connectionId` of the message it appends to, not its own.
+ */
+const publishers: string[] = [];
+/** How many repairs (full-content updates) the reply's messages got. */
+let updates = 0;
 const statuses: TurnStatus[] = [];
 
 const decoder = vercelDecoder();
@@ -82,11 +101,17 @@ decoder.onEvent(({ event, message }) => {
   // reply would count its text twice.
   if (event?.type !== 'text-delta' || message.action === 'message.summary') return;
   const attempt = Number(headersOf(message).attempt);
-  textByAttempt.set(attempt, (textByAttempt.get(attempt) ?? '') + event.delta);
+  if (attempt === 1 && message.id && message.action !== 'message.update') publishers.push(message.id.split(':')[0]);
+  // A repair that replaces the text, rather than extending it, holds the whole text.
+  const before = replacesContent(event, message) ? '' : (textByAttempt.get(attempt) ?? '');
+  textByAttempt.set(attempt, before + event.delta);
   deltasByAttempt.set(attempt, (deltasByAttempt.get(attempt) ?? 0) + 1);
 });
 decoder.onError((error) => console.error('decode error:', error.message));
 await channel.subscribe(decoder.receive);
+await channel.subscribe((message) => {
+  if (message.action === 'message.update') updates++;
+});
 await channel.subscribe(STATUS_MESSAGE, (message) => statuses.push(message.data as TurnStatus));
 await channel.presence.enter();
 
@@ -106,8 +131,27 @@ const turn = await api<{ workflowId: string; replyId: string }>('/api/turns', {
 console.log(`Started ${turn.workflowId} on ${channelName}`);
 
 let killed: string | undefined;
+/** The pool connection broken, and how many deltas had arrived by then. */
+let broken: { worker: string; index: number; id: string; afterDeltas: number } | undefined;
 let description: TurnDescription;
 try {
+  if (breakAction) {
+    const running = await waitFor('the reply to stream', async () => {
+      if ((deltasByAttempt.get(1) ?? 0) < DELTAS_BEFORE_KILL) return undefined;
+      const description = await api<TurnDescription>(`/api/turns/${turn.workflowId}`);
+      const stream = description.activities.find((activity) => activity.type === 'streamReply');
+      return stream?.attempts.find((attempt) => attempt.attempt === 1 && attempt.state === 'running')?.worker;
+    });
+    const worker = running.replace(/^worker-/, '');
+    const id = publishers.at(-1)!;
+    const workers = await api<WorkerStatus[]>('/api/workers');
+    const connection = workers.find((status) => status.name === worker)?.connections.find((c) => c.id === id);
+    if (!connection) throw new Error(`The stream's connection ${id} isn't one of worker ${worker}'s`);
+    broken = { worker, index: connection.index, id, afterDeltas: publishers.length };
+    await api(`/api/workers/${worker}/connections/${connection.index}/${breakAction}`, {});
+    console.log(`${breakAction === 'drop' ? 'Dropped' : 'Failed'} worker ${worker}'s conn ${connection.index} after ${broken.afterDeltas} text deltas`);
+  }
+
   if (kill) {
     const worker = await waitFor('the reply to stream', async () => {
       if ((deltasByAttempt.get(1) ?? 0) < DELTAS_BEFORE_KILL) return undefined;
@@ -153,6 +197,23 @@ if (reply) {
     `decoded attempt ${reply.attempt} matches the activity's text (${reply.text.length} chars` +
       (decoded === reply.text ? ')' : `; decoded ${decoded.length}, first difference at ${same}: ${JSON.stringify(decoded.slice(same, same + 40))})`),
   );
+
+  if (broken) {
+    check(reply.attempt === 1, `the pool carried the reply on, with no Temporal retry (attempt ${reply.attempt})`);
+    const stored = await rest.channels.get(channelName).getMessage(reply.serial);
+    const storedText = String(stored.data ?? '');
+    let same = 0;
+    while (same < storedText.length && storedText[same] === reply.text[same]) same++;
+    check(
+      storedText === reply.text,
+      `the message Ably stores matches the activity's text` +
+        (storedText === reply.text ? '' : ` (stored ${storedText.length} chars, first difference at ${same}: ${JSON.stringify(storedText.slice(same, same + 40))})`),
+    );
+    const after = [...new Set(publishers.slice(broken.afterDeltas))];
+    const moved = after.filter((id) => id !== broken!.id);
+    console.log(`     after the ${breakAction}: ${moved.length ? `moved to ${moved.join(', ')}` : `stayed on ${broken.id}`}; repair updates: ${updates}`);
+    if (breakAction === 'fail') check(moved.length > 0, 'the reply moved off the failed connection');
+  }
 
   if (kill) {
     check(reply.attempt > 1, `the reply took more than one attempt (${reply.attempt})`);
