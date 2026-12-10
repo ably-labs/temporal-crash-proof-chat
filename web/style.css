@@ -423,6 +423,15 @@ h3 {
   margin: 0;
 }
 
+.injection select {
+  font: inherit;
+  color: var(--text);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 1px 4px;
+}
+
 .composer {
   display: flex;
   align-items: center;
@@ -555,8 +564,18 @@ button.conn:focus-visible,
   background: var(--red);
 }
 
+/* Stalled: hollow, since nothing is getting through, though ably-js still reads it as connected. */
+.conn.stalled {
+  background: transparent;
+  box-shadow: inset 0 0 0 2px var(--yellow);
+}
+
 .conn.carrying {
   box-shadow: 0 0 0 3px var(--violet);
+}
+
+.conn.stalled.carrying {
+  box-shadow: inset 0 0 0 2px var(--yellow), 0 0 0 3px var(--violet);
 }
 
 .conn-controls {
@@ -854,6 +873,10 @@ button.conn:focus-visible,
 
   .conn.carrying {
     box-shadow: 0 0 0 2px var(--violet);
+  }
+
+  .conn.stalled.carrying {
+    box-shadow: inset 0 0 0 2px var(--yellow), 0 0 0 2px var(--violet);
   }
 
   .worker .button {

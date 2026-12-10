@@ -115,14 +115,14 @@ export class Supervisor {
   }
 
   /**
-   * Drops or fails one of the worker's pool connections. Returns false if the worker isn't running or has no such
+   * Drops, stalls or fails one of the worker's pool connections. Returns false if the worker isn't running or has no such
    * connection.
    */
   breakConnection(name: WorkerName, index: number, action: ConnectionAction): boolean {
     const worker = this.workers.get(name)!;
     if (!worker.child || !worker.status.connections.some((connection) => connection.index === index)) return false;
     this.send(worker.child, { type: 'break-connection', index, action });
-    console.log(`[supervisor] ${action === 'drop' ? 'dropping' : 'failing'} connection ${index} of worker ${name}`);
+    console.log(`[supervisor] ${action === 'drop' ? 'dropping' : `${action}ing`} connection ${index} of worker ${name}`);
     return true;
   }
 

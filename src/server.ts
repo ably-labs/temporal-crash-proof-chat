@@ -1,6 +1,6 @@
 // The demo web server. It serves the browser app, issues Ably token requests to the browser (the API key never leaves
 // the server), starts chat turns with a Temporal client, reports each turn's activities from Temporal, kills or
-// restarts the worker processes on request, and drops or fails one of a worker's pool connections.
+// restarts the worker processes on request, and drops, stalls or fails one of a worker's pool connections.
 
 import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
@@ -9,6 +9,7 @@ import { Client, Connection, WorkflowFailedError, type WorkflowHandle } from '@t
 import { defaultPayloadConverter } from '@temporalio/common';
 import { createHttpClient } from '@ably/pubsub-server';
 import { config, PROJECT_DIR, temporalUiUrl, WORKER_NAMES } from './config.js';
+import type { ConnectionAction } from './pool-connections.js';
 import type { Supervisor } from './supervisor.js';
 import type { ChatTurnInput } from './workflows.js';
 
@@ -37,6 +38,8 @@ export interface TurnRequest {
   loseFirstResponse?: boolean;
   /** False to publish the turn's statuses without idempotency. */
   idempotentPublishing?: boolean;
+  /** How many attempts the reply gets, from 1 to 10. */
+  replyAttempts?: number;
 }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -106,6 +109,12 @@ export async function startServer(supervisor: Supervisor) {
       if (body.replyId !== undefined && !UUID.test(body.replyId)) {
         return json(res, 400, { error: 'replyId must be a lowercase UUID' });
       }
+      if (
+        body.replyAttempts !== undefined &&
+        !(Number.isInteger(body.replyAttempts) && body.replyAttempts >= 1 && body.replyAttempts <= 10)
+      ) {
+        return json(res, 400, { error: 'replyAttempts must be a whole number from 1 to 10' });
+      }
       const replyId = body.replyId ?? randomUUID();
       const workflowId = `turn-${replyId}`;
       const input: ChatTurnInput = {
@@ -114,12 +123,14 @@ export async function startServer(supervisor: Supervisor) {
         replyId,
         messages: body.messages,
         idempotentPublishing: body.idempotentPublishing !== false,
+        replyAttempts: body.replyAttempts,
       };
       if (body.loseFirstResponse) supervisor.addLoseFirstResponse(workflowId);
       const handle = await temporal.workflow.start('chatTurn', { taskQueue: config.taskQueue, workflowId, args: [input] });
       const injected = [
         body.loseFirstResponse && 'losing first responses',
         body.idempotentPublishing === false && 'without idempotency',
+        body.replyAttempts !== undefined && `${body.replyAttempts} reply attempts`,
       ].filter(Boolean);
       console.log(`[server] started ${workflowId} on ${body.channel}${injected.length ? ` (${injected.join(', ')})` : ''}`);
       return json(res, 200, {
@@ -151,10 +162,10 @@ export async function startServer(supervisor: Supervisor) {
       return json(res, 200, supervisor.list());
     }
 
-    const connectionAction = /^\/api\/workers\/([^/]+)\/connections\/(\d+)\/(drop|fail)$/.exec(url.pathname);
+    const connectionAction = /^\/api\/workers\/([^/]+)\/connections\/(\d+)\/(drop|stall|fail)$/.exec(url.pathname);
     if (req.method === 'POST' && connectionAction) {
       const [, name, index, action] = connectionAction;
-      if (!supervisor.has(name) || !supervisor.breakConnection(name, Number(index), action as 'drop' | 'fail')) {
+      if (!supervisor.has(name) || !supervisor.breakConnection(name, Number(index), action as ConnectionAction)) {
         return json(res, 404, { error: `Worker ${name} isn't running, or has no connection ${index}` });
       }
       return json(res, 200, supervisor.list());

@@ -1,5 +1,5 @@
 // A worker's view of its channel pool's connections, and the means to break one, so the demo can show a single pool
-// connection dropping or failing while the reply streams on.
+// connection dropping, stalling or failing while the reply streams on.
 //
 // The pool has no API that lists its clients or their connections, so this reaches past it: it captures each client as
 // the pool opens it, and breaks a connection through ably-js internals. Only the trigger is fake. Once a connection is
@@ -24,8 +24,10 @@ export interface ConnectionStatus {
 }
 
 export interface Incident {
-  kind: 'drop' | 'fail';
+  kind: 'drop' | 'stall' | 'fail';
   at: number;
+  /** For a stall, when ably-js noticed it: the first time the connection left the connected state. */
+  detectedAt?: number;
   /** When the connection was next connected. */
   recoveredAt?: number;
   /** Whether it recovered with the same connection ID, as a resumed connection does. */
@@ -33,6 +35,9 @@ export interface Incident {
 }
 
 export type ConnectionAction = Incident['kind'];
+
+/** Each action in the past tense, for logs. */
+export const BROKE: Record<ConnectionAction, string> = { drop: 'dropped', stall: 'stalled', fail: 'failed' };
 
 /**
  * Opens the pool, and returns its clients in the order it opened them. The pool calls the public `connect()` on each
@@ -60,36 +65,15 @@ export async function openPool(pool: RealtimeChannelPool, options: ClientOptions
   return clients;
 }
 
-/**
- * Keeps a channel name on its client while operations on it are in flight and the client is only reconnecting.
- *
- * Without this, the pool moves the name to another client as soon as its client is no longer connected. The appends
- * that follow then race the ones the reconnecting client sends again once it resumes, and the reply's text arrives out
- * of order. This should be fixed in the pool itself, after which this patch goes.
- */
-export function keepChannelsOnReconnectingClients(pool: RealtimeChannelPool) {
-  interface PoolClient {
-    underlyingClient: RealtimeClient;
-  }
-  interface Binding {
-    client: PoolClient | null;
-    inFlight: number;
-  }
-  const internal = pool as unknown as { resolve(binding: Binding): PoolClient };
-  const resolve = internal.resolve.bind(pool);
-  internal.resolve = (binding) => {
-    const state = binding.client?.underlyingClient.connection.state;
-    if (binding.client && binding.inFlight > 0 && (state === 'connecting' || state === 'disconnected')) {
-      return binding.client;
-    }
-    return resolve(binding);
-  };
-}
-
 /** The ably-js internals that break a connection. */
 interface Transport {
   wsConnection?: { terminate?(): void };
   onProtocolMessage(message: { action: number; error: ErrorInfo }): void;
+  /** Handles each frame the socket receives. */
+  onWsData(data: unknown): void;
+  /** Restarts the idle timer, on each frame and each WebSocket ping the socket receives. */
+  onActivity(): void;
+  send(message: unknown): void;
 }
 function transportOf(client: RealtimeClient): Transport | undefined {
   const manager = (client.connection as unknown as { connectionManager?: { activeProtocol?: { getTransport(): Transport } } })
@@ -119,7 +103,11 @@ export class PoolConnections {
         if (change.current === 'failed') this.retryAt.set(index, Date.now() + this.failedRetryTimeout);
         else this.retryAt.delete(index);
         const incident = this.incidents.get(index);
-        if (change.current === 'connected' && incident && incident.recoveredAt === undefined) {
+        // Until ably-js notices a stall, the connection still reads as connected, so it hasn't recovered yet.
+        const unnoticedStall = incident?.kind === 'stall' && incident.detectedAt === undefined;
+        if (unnoticedStall && change.current !== 'connected') {
+          incident.detectedAt = Date.now();
+        } else if (change.current === 'connected' && incident && incident.recoveredAt === undefined && !unnoticedStall) {
           incident.recoveredAt = Date.now();
           incident.sameId = client.connection.id === incident.previousId;
         }
@@ -137,7 +125,13 @@ export class PoolConnections {
         id: client.connection.id ?? undefined,
         state: client.connection.state,
         retryAt: this.retryAt.get(index),
-        incident: incident && { kind: incident.kind, at: incident.at, recoveredAt: incident.recoveredAt, sameId: incident.sameId },
+        incident: incident && {
+          kind: incident.kind,
+          at: incident.at,
+          detectedAt: incident.detectedAt,
+          recoveredAt: incident.recoveredAt,
+          sameId: incident.sameId,
+        },
       };
     });
   }
@@ -146,11 +140,27 @@ export class PoolConnections {
     this.onChange(this.list());
   }
 
+  /** Whether at least one connection is connected, so the pool can take writes. */
+  anyConnected(): boolean {
+    return this.clients.some((client) => client.connection.state === 'connected');
+  }
+
+  /**
+   * Whether the pool would still hand out a client: at least one connection is neither failed nor suspended. A client
+   * that is connecting or disconnected queues its writes and sends them once it connects.
+   */
+  anyUsable(): boolean {
+    return this.clients.some((client) => !['failed', 'suspended', 'closing', 'closed'].includes(client.connection.state));
+  }
+
   /**
    * Breaks one connection. A drop kills its socket, as a network failure would: ably-js reconnects and resumes the
-   * connection, and sends its unacknowledged messages again. A fail hands ably-js the connection-level error that Ably
-   * sends when it ends a connection for good: ably-js rejects the connection's pending messages, and the pool
-   * reconnects the client after `failedRetryTimeout`, with a new connection ID.
+   * connection, and sends its unacknowledged messages again. A stall stops the connection's traffic both ways and leaves
+   * its socket open, as a network that silently stops delivering would: nothing tells ably-js, so it only notices when
+   * the server's heartbeats are overdue (the server's `maxIdleInterval`, 15 seconds, plus `realtimeRequestTimeout`, 10
+   * seconds), then reconnects on a new socket and resumes as after a drop. A fail hands ably-js the connection-level
+   * error that Ably sends when it ends a connection for good: ably-js rejects the connection's pending messages, and the
+   * pool reconnects the client after `failedRetryTimeout`, with a new connection ID.
    */
   break(index: number, action: ConnectionAction) {
     const client = this.clients[index - 1];
@@ -163,6 +173,11 @@ export class PoolConnections {
     if (action === 'drop') {
       if (!transport.wsConnection?.terminate) throw new Error(`Connection ${index} has no WebSocket to drop`);
       transport.wsConnection.terminate();
+    } else if (action === 'stall') {
+      // Only this transport is stalled. The one ably-js opens to reconnect works normally.
+      transport.onWsData = () => {};
+      transport.onActivity = () => {};
+      transport.send = () => {};
     } else {
       transport.onProtocolMessage({
         action: ERROR_ACTION,

@@ -16,9 +16,9 @@
   },
   "dependencies": {
     "@ably/ai-transport": "1.0.0",
-    "@ably/pubsub-core": "3.1.0",
-    "@ably/pubsub-device": "3.1.0",
-    "@ably/pubsub-server": "3.1.0",
+    "@ably/pubsub-core": "3.4.0",
+    "@ably/pubsub-device": "3.4.0",
+    "@ably/pubsub-server": "3.4.0",
     "@ai-sdk/anthropic": "4.0.90",
     "@temporalio/activity": "1.24.0",
     "@temporalio/client": "1.24.0",

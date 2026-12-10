@@ -78,6 +78,7 @@ export function createChat(session: Session, events: ChatEvents) {
   const send = byId<HTMLButtonElement>('send');
   const loseFirstResponse = byId<HTMLInputElement>('lose-first-response');
   const idempotentPublishing = byId<HTMLInputElement>('idempotent-publishing');
+  const replyAttempts = byId<HTMLSelectElement>('reply-attempts');
 
   byId('chat-channel').textContent = `${channelName} · AI Transport`;
 
@@ -298,6 +299,7 @@ export function createChat(session: Session, events: ChatEvents) {
         replyId,
         loseFirstResponse: loseFirstResponse.checked,
         idempotentPublishing: idempotentPublishing.checked,
+        replyAttempts: Number(replyAttempts.value),
       });
       events.onTurnStarted(turn);
     } catch (err) {

@@ -1,9 +1,9 @@
 // The worker cards. Each shows the worker process's state and its channel pool, one dot per connection coloured by its
 // state, with a ring on the connection carrying the current reply. A button kills the worker, as a crash would, or
-// starts it again. Selecting a connection's dot offers to drop it (a network blip) or fail it (a fatal error), to show
-// the pool carrying the reply on without Temporal noticing.
+// starts it again. Selecting a connection's dot offers to drop it (a network blip), stall it (a network that silently
+// stops delivering) or fail it (a fatal error), to show the pool carrying the reply on without Temporal noticing.
 
-import type { ConnectionStatus } from '../src/pool-connections.js';
+import type { ConnectionAction, ConnectionStatus } from '../src/pool-connections.js';
 import type { WorkerStatus } from '../src/supervisor.js';
 import { STATUS_MESSAGE, type TurnStatus } from '../src/protocol.js';
 import type { ConnectionMap } from './connections.js';
@@ -13,8 +13,13 @@ import { isSummary, replyHeadersOf, type Session } from './session.js';
 const POLL_MS = 500;
 /** How long a recovered connection stays marked, so that a resume that takes a few milliseconds can still be seen. */
 const RECOVERED_MARK_MS = 2500;
-/** How long the last incident on a pool stays described under it. */
+/** How long the last incident on a pool stays described under it, once the connection has recovered. */
 const INCIDENT_SHOWN_MS = 30_000;
+/**
+ * Roughly how long ably-js takes to notice a stalled connection: the server's `maxIdleInterval` (15 seconds) plus the
+ * client's `realtimeRequestTimeout` (10 seconds), from the last frame it received.
+ */
+const STALL_NOTICED_S = 25;
 
 /**
  * One worker's card. Its elements are updated in place on every poll rather than rebuilt, so a click or keyboard focus
@@ -29,6 +34,7 @@ interface Card {
   controls: HTMLElement;
   detail: HTMLElement;
   drop: HTMLButtonElement;
+  stall: HTMLButtonElement;
   fail: HTMLButtonElement;
   incident: HTMLElement;
   button: HTMLButtonElement;
@@ -44,8 +50,16 @@ const STATE_BADGES: Record<WorkerStatus['state'], [string, string]> = {
   exited: ['Stopped', 'grey'],
 };
 
+/** Whether the connection is stalled and ably-js hasn't noticed yet, so it still reads as connected. */
+function unnoticedStall(connection: ConnectionStatus): boolean {
+  return connection.incident?.kind === 'stall' && connection.incident.detectedAt === undefined;
+}
+
+const BROKE: Record<ConnectionAction, string> = { drop: 'dropped', stall: 'stalled', fail: 'failed' };
+
 /** The dot's class for a connection state. */
 function stateClass(connection: ConnectionStatus): string {
+  if (unnoticedStall(connection)) return 'stalled';
   const recovering = connection.incident?.recoveredAt === undefined && connection.incident !== undefined;
   const justRecovered = connection.incident?.recoveredAt !== undefined && Date.now() - connection.incident.recoveredAt < RECOVERED_MARK_MS;
   switch (connection.state) {
@@ -68,18 +82,23 @@ const duration = (ms: number) => (ms < 1000 ? `${ms} ms` : `${(ms / 1000).toFixe
 /** What happened to the connection the demo last broke, in a sentence. */
 function describeIncident(connection: ConnectionStatus): string | undefined {
   const { incident, index } = connection;
-  if (!incident || Date.now() - incident.at > INCIDENT_SHOWN_MS) return undefined;
-  const name = `Conn ${index}`;
+  if (!incident || Date.now() - (incident.recoveredAt ?? incident.at) > INCIDENT_SHOWN_MS) return undefined;
+  const what = `Conn ${index} ${BROKE[incident.kind]}`;
+  if (unnoticedStall(connection)) {
+    return `${what} ${seconds(Date.now() - incident.at)} ago. ably-js still sees it as connected, until the server's heartbeat is overdue (up to ${STALL_NOTICED_S}s).`;
+  }
+  // For a stall, how long ably-js took to notice it.
+  const noticed = incident.detectedAt === undefined ? '' : ` ably-js noticed after ${duration(incident.detectedAt - incident.at)}.`;
   if (incident.recoveredAt !== undefined) {
     const took = duration(incident.recoveredAt - incident.at);
     return incident.sameId
-      ? `${name} ${incident.kind === 'drop' ? 'dropped' : 'failed'}, and resumed after ${took} with the same connection ID.`
-      : `${name} ${incident.kind === 'drop' ? 'dropped' : 'failed'}, and reconnected after ${took} with a new connection ID.`;
+      ? `${what}.${noticed} It resumed after ${took} with the same connection ID.`
+      : `${what}.${noticed} It reconnected after ${took} with a new connection ID.`;
   }
   if (connection.state === 'failed' && connection.retryAt) {
-    return `${name} failed. The pool reconnects it in ${seconds(connection.retryAt - Date.now())}.`;
+    return `${what}. The pool reconnects it in ${seconds(connection.retryAt - Date.now())}.`;
   }
-  return `${name} ${incident.kind === 'drop' ? 'dropped' : 'failed'}, ${connection.state}…`;
+  return `${what}.${noticed} It is ${connection.state}…`;
 }
 
 export function createWorkers(session: Session, connections: ConnectionMap) {
@@ -124,7 +143,7 @@ export function createWorkers(session: Session, connections: ConnectionMap) {
       const poolText = el('span', { class: 'pool-text' });
       const pool = el('div', { class: 'pool' }, el('span', { class: 'pool-label', text: 'Pool' }), poolText);
       const detail = el('span', { class: 'conn-detail' });
-      const action = (label: string, kind: 'drop' | 'fail', title: string) => {
+      const action = (label: string, kind: ConnectionAction, title: string) => {
         const button = el('button', { class: 'button small', text: label, attrs: { type: 'button', title } });
         button.addEventListener('click', () => {
           const view = cards.get(name)!;
@@ -133,8 +152,13 @@ export function createWorkers(session: Session, connections: ConnectionMap) {
         return button;
       };
       const drop = action('Drop', 'drop', 'Kill its socket, as a network blip would. ably-js resumes the connection.');
+      const stall = action(
+        'Stall',
+        'stall',
+        `Stop its traffic without closing its socket, as a network that silently stops delivering would. ably-js notices when the server's heartbeat is overdue, after up to ${STALL_NOTICED_S} seconds, then resumes the connection.`,
+      );
       const fail = action('Fail', 'fail', 'Give it a fatal connection error. The pool reconnects it after 10 seconds.');
-      const controls = el('div', { class: 'conn-controls', attrs: { hidden: '' } }, detail, drop, fail);
+      const controls = el('div', { class: 'conn-controls', attrs: { hidden: '' } }, detail, drop, stall, fail);
       const incident = el('p', { class: 'pool-incident', attrs: { 'aria-live': 'polite' } });
       const button = el('button', { class: 'button', attrs: { type: 'button' } });
       const root = el(
@@ -147,7 +171,7 @@ export function createWorkers(session: Session, connections: ConnectionMap) {
         button,
       );
       button.addEventListener('click', () => void act(name, button));
-      card = { root, badges, pool, dots: [], poolText, controls, detail, drop, fail, incident, button };
+      card = { root, badges, pool, dots: [], poolText, controls, detail, drop, stall, fail, incident, button };
       cards.set(name, card);
       container.append(root);
     }
@@ -166,7 +190,7 @@ export function createWorkers(session: Session, connections: ConnectionMap) {
     }
   }
 
-  async function breakConnection(name: string, index: number, action: 'drop' | 'fail') {
+  async function breakConnection(name: string, index: number, action: ConnectionAction) {
     try {
       statuses = await postJson<WorkerStatus[]>(`/api/workers/${name}/connections/${index}/${action}`);
       render();
@@ -183,8 +207,9 @@ export function createWorkers(session: Session, connections: ConnectionMap) {
       return;
     }
     view.controls.hidden = false;
-    view.detail.textContent = `Conn ${connection.index} · ${connection.id ?? 'no ID'} · ${connection.state}`;
-    view.drop.disabled = view.fail.disabled = connection.state !== 'connected';
+    const stalled = unnoticedStall(connection);
+    view.detail.textContent = `Conn ${connection.index} · ${connection.id ?? 'no ID'} · ${stalled ? 'stalled' : connection.state}`;
+    view.drop.disabled = view.stall.disabled = view.fail.disabled = connection.state !== 'connected' || stalled;
   }
 
   /** Makes the card show `count` dots, as buttons once the worker has reported its connections. */
@@ -234,8 +259,9 @@ export function createWorkers(session: Session, connections: ConnectionMap) {
           dot.className = `conn ${stateClass(connection)}${carrying?.index === connection.index ? ' carrying' : ''}${
             view.selected === connection.index ? ' selected' : ''
           }`;
-          dot.title = `Conn ${connection.index}: ${connection.state}`;
-          dot.setAttribute('aria-label', `Connection ${connection.index}, ${connection.state}. Select to drop or fail it.`);
+          const state = unnoticedStall(connection) ? 'stalled' : connection.state;
+          dot.title = `Conn ${connection.index}: ${state}`;
+          dot.setAttribute('aria-label', `Connection ${connection.index}, ${state}. Select to drop, stall or fail it.`);
           dot.setAttribute('aria-pressed', String(view.selected === connection.index));
         });
       } else {

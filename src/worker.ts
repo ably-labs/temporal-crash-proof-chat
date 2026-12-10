@@ -6,7 +6,8 @@
 // has stopped, which waits for publishes still in flight. `AblyHttpPlugin` registers the `ably.*` activities that the
 // workflow's discrete Ably calls run as, with an Ably HTTP client of its own.
 //
-// The worker also reports the state of each pool connection, and drops or fails one when the page asks it to.
+// The worker also reports the state of each pool connection, and drops, stalls or fails one when the page asks it to. While
+// none of its connections is up, it stops taking activity tasks (see pool-gate.ts), so a retry goes to the other worker.
 
 import { fileURLToPath } from 'node:url';
 import { DefaultLogger, NativeConnection, Runtime, Worker } from '@temporalio/worker';
@@ -15,7 +16,8 @@ import { AblyHttpPlugin } from '@ably/pubsub-server/temporal';
 import { createActivities } from './activities.js';
 import { config } from './config.js';
 import { loseFirstResponse, loseFirstResponseInterceptor } from './failure-injection.js';
-import { keepChannelsOnReconnectingClients, openPool, PoolConnections } from './pool-connections.js';
+import { BROKE, openPool, PoolConnections } from './pool-connections.js';
+import { PoolGate } from './pool-gate.js';
 import type { SupervisorMessage, WorkerMessage } from './supervisor-messages.js';
 
 const name = process.env.WORKER_NAME ?? 'A';
@@ -35,7 +37,7 @@ process.on('message', (message: SupervisorMessage) => {
   } else if (message.type === 'break-connection') {
     try {
       connections?.break(message.index, message.action);
-      console.log(`${tag} ${message.action === 'drop' ? 'dropped' : 'failed'} pool connection ${message.index}`);
+      console.log(`${tag} ${BROKE[message.action]} pool connection ${message.index}`);
     } catch (err) {
       console.error(`${tag} could not break pool connection ${message.index}:`, err instanceof Error ? err.message : err);
     }
@@ -53,10 +55,11 @@ Runtime.install({ logger: new DefaultLogger('WARN') });
 const clientOptions = { key: config.ablyKey, endpoint: config.ablyEndpoint };
 const failedRetryTimeout = 10_000;
 const pool = createRealtimeChannelPool(clientOptions, { size: config.poolSize, failedRetryTimeout });
-keepChannelsOnReconnectingClients(pool);
-connections = new PoolConnections(await openPool(pool, clientOptions), failedRetryTimeout, (list) =>
-  report({ type: 'connections', connections: list }),
-);
+const gate = new PoolGate(() => connections?.anyConnected() ?? false);
+connections = new PoolConnections(await openPool(pool, clientOptions), failedRetryTimeout, (list) => {
+  report({ type: 'connections', connections: list });
+  gate.update();
+});
 connections.report();
 report({ type: 'pool', state: 'open', size: config.poolSize });
 console.log(`${tag} channel pool open: ${config.poolSize} realtime connections`);
@@ -69,13 +72,22 @@ const worker = await Worker.create({
   // Shown on each activity attempt in the Temporal UI, and read by the server to say which worker ran it.
   identity: `worker-${name}`,
   workflowsPath: fileURLToPath(new URL('./workflows.ts', import.meta.url)),
-  activities: createActivities(pool, name),
+  activities: createActivities(pool, name, connections),
   plugins: [new AblyHttpPlugin({ clientOptions: { key: config.ablyKey, endpoint: config.ablyEndpoint } })],
   interceptors: { activity: [loseFirstResponseInterceptor] },
   // Without a workflow cache, every workflow task goes to the shared task queue rather than to the worker that ran
   // the last one. Otherwise, after the worker that last ran a turn is killed, the turn's next workflow task waits for
   // the sticky queue's timeout before the other worker can take it.
   maxCachedWorkflows: 0,
+  // A poll holds the slot it reserved, so a worker whose pool has gone down can still take one task per poll it had
+  // open, which fails at once. One activity poll at a time keeps that to one task.
+  activityTaskPollerBehavior: { type: 'simple-maximum', maximum: 1 },
+  tuner: {
+    activityTaskSlotSupplier: gate,
+    workflowTaskSlotSupplier: { type: 'fixed-size', numSlots: 100 },
+    localActivityTaskSlotSupplier: { type: 'fixed-size', numSlots: 100 },
+    nexusTaskSlotSupplier: { type: 'fixed-size', numSlots: 100 },
+  },
   // Send the streaming activity's heartbeats (and the serials they carry) at least every half second, rather than at
   // 80% of its heartbeat timeout, so a retry finds nearly every message the killed attempt published.
   maxHeartbeatThrottleInterval: '500 milliseconds',

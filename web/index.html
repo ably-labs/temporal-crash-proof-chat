@@ -53,6 +53,13 @@
           <legend>Failure injection</legend>
           <label><input type="checkbox" id="lose-first-response" /> Lose the first REST response</label>
           <label><input type="checkbox" id="idempotent-publishing" checked /> Idempotent publishing</label>
+          <label class="attempts"
+            >Reply attempts
+            <select id="reply-attempts">
+              <option>1</option><option>2</option><option>3</option><option>4</option><option selected>5</option>
+              <option>6</option><option>7</option><option>8</option><option>9</option><option>10</option>
+            </select></label
+          >
         </fieldset>
 
         <form class="composer" id="composer">

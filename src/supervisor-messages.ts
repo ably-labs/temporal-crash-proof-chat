@@ -15,5 +15,5 @@ export type WorkerMessage =
 export type SupervisorMessage =
   /** Every workflow ID whose plugin writes should lose their first response, replacing the worker's set. */
   | { type: 'lose-first-response'; workflowIds: string[] }
-  /** Drop or fail one of the worker's pool connections. */
+  /** Drop, stall or fail one of the worker's pool connections. */
   | { type: 'break-connection'; index: number; action: ConnectionAction };

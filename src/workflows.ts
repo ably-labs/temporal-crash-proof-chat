@@ -35,14 +35,20 @@ const ably = new TemporalAblyHttpClient({ activityOptions });
 // client, so Ably cannot tell that it is a retry, and a lost response shows up as a duplicated status.
 const ablyWithoutIdempotency = new TemporalAblyHttpClient({ activityOptions, idempotentPublishing: false });
 
-const { streamReply } = proxyActivities<Activities>({
-  summary: 'Stream the reply through the channel pool',
-  startToCloseTimeout: '5 minutes',
-  // The activity heartbeats as it streams, so a dead worker is noticed within 5 seconds and the stream is retried on
-  // the other worker.
-  heartbeatTimeout: '5 seconds',
-  retry: { initialInterval: '1 second', backoffCoefficient: 1, maximumAttempts: 3 },
-});
+/** How many attempts the reply gets by default, if the turn doesn't say. */
+export const DEFAULT_REPLY_ATTEMPTS = 5;
+
+/** The streaming activity, with the number of attempts the turn allows. */
+function streamReplyActivity(maximumAttempts: number) {
+  return proxyActivities<Activities>({
+    summary: 'Stream the reply through the channel pool',
+    startToCloseTimeout: '5 minutes',
+    // The activity heartbeats as it streams, so a dead worker is noticed within 5 seconds and the stream is retried on
+    // the other worker.
+    heartbeatTimeout: '5 seconds',
+    retry: { initialInterval: '1 second', backoffCoefficient: 1, maximumAttempts },
+  }).streamReply;
+}
 
 export interface ChatTurnInput {
   channel: string;
@@ -53,6 +59,8 @@ export interface ChatTurnInput {
   messages: UIMessage[];
   /** False to publish the status messages without idempotency, for the failure injection toggle. */
   idempotentPublishing?: boolean;
+  /** How many attempts the reply gets before the turn fails. Defaults to {@link DEFAULT_REPLY_ATTEMPTS}. */
+  replyAttempts?: number;
 }
 
 export interface ChatTurnResult {
@@ -83,6 +91,7 @@ export async function chatTurn(input: ChatTurnInput): Promise<ChatTurnResult> {
 
   let reply: StreamReplyResult;
   try {
+    const streamReply = streamReplyActivity(input.replyAttempts ?? DEFAULT_REPLY_ATTEMPTS);
     reply = await streamReply({ channel: input.channel, replyId: input.replyId, messages: input.messages });
   } catch (err) {
     if (!(err instanceof ActivityFailure)) throw err;

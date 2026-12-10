@@ -2,18 +2,21 @@
 // starts and injects it here, so every concurrent activity on the worker shares the pool's few connections.
 //
 // The reply is published with AI Transport's Vercel adaptor, which opens a message on a stream's first delta and
-// appends each later delta to it. Every write carries `replyId`, `attempt` and `worker` headers, so a subscriber can
-// tell the attempts at one reply apart.
+// appends each later delta to it, through a writer that sends those appends as a sequenced `MessageStream` (see
+// message-streams.ts). Every write carries `replyId`, `attempt` and `worker` headers, so a subscriber can tell the
+// attempts at one reply apart.
 //
 // A retried attempt cannot continue the failed attempt's messages, since the model will not regenerate the same
 // text. So it deletes them, finding their serials in the failed attempt's heartbeat details, and streams the reply
 // again as new messages. The browser replaces the reply when it sees a higher attempt.
 
-import { Context, log } from '@temporalio/activity';
+import { ApplicationFailure, Context, log } from '@temporalio/activity';
 import type { UIMessage } from 'ai';
 import { vercelAdaptor } from '@ably/ai-transport/vercel';
 import type { RealtimeChannelPool } from '@ably/pubsub-server';
+import { messageStreamWriter } from './message-streams.js';
 import { streamModelReply } from './model.js';
+import type { PoolConnections } from './pool-connections.js';
 
 export interface StreamReplyInput {
   /** The conversation's channel. */
@@ -46,14 +49,27 @@ interface StreamProgress {
   serials: string[];
 }
 
-export function createActivities(pool: RealtimeChannelPool, worker: string) {
+/**
+ * @param connections - The state of the pool's connections. A worker whose pool has none connected stops taking
+ *   activity tasks, but can still take one it had already polled for, which then fails at once.
+ */
+export function createActivities(
+  pool: RealtimeChannelPool,
+  worker: string,
+  connections: Pick<PoolConnections, 'anyConnected' | 'anyUsable'>,
+) {
   return {
     async streamReply({ channel: name, replyId, messages }: StreamReplyInput): Promise<StreamReplyResult> {
       const context = Context.current();
       const { attempt } = context.info;
+      if (!connections.anyConnected()) {
+        throw ApplicationFailure.retryable(`Worker ${worker} has no connected Ably connection`, 'PoolDisconnected');
+      }
 
       // Stops the model call when the pipe ends for any reason, as well as when Temporal cancels the activity: a pipe
-      // that fails releases the model's stream without cancelling it, which would leave the call running.
+      // that fails releases the model's stream without cancelling it, which would leave the call running. It also stops
+      // the pipe as soon as the writer gives up on a message, since AI Transport only checks its writes at the end of
+      // each part of the reply, and the attempt would otherwise run until the model had finished that part.
       const abort = new AbortController();
       const signal = AbortSignal.any([context.cancellationSignal, abort.signal]);
 
@@ -70,6 +86,16 @@ export function createActivities(pool: RealtimeChannelPool, worker: string) {
       context.heartbeat(progress());
       const heartbeat = setInterval(() => context.heartbeat(progress()), 1000);
 
+      let writerFailure: Error | undefined;
+      const writer = messageStreamWriter(channel, {
+        canMove: () => connections.anyUsable(),
+        onMove: (serial) => log.info('Moved a streamed message to another pool connection', { replyId, attempt, serial }),
+        onGiveUp: (error) => {
+          writerFailure = error;
+          abort.abort(error);
+        },
+      });
+      let failed = true;
       try {
         for (const serial of previous) {
           await channel.deleteMessage({ serial }, { description: `Replaced by attempt ${attempt} on worker ${worker}` });
@@ -83,7 +109,7 @@ export function createActivities(pool: RealtimeChannelPool, worker: string) {
         const stream = await streamModelReply(messages, replyId, signal);
         let serial: string | undefined;
         let text = '';
-        for await (const published of vercelAdaptor(channel).pipeEach(stream, {
+        for await (const published of vercelAdaptor(writer).pipeEach(stream, {
           signal,
           headers: { replyId, attempt, worker },
         })) {
@@ -101,10 +127,15 @@ export function createActivities(pool: RealtimeChannelPool, worker: string) {
         if (!serial) {
           throw new Error('The model replied with no text');
         }
+        failed = false;
         return { serial, serials, deleted: previous, attempt, worker, text };
+      } catch (err) {
+        // The pipe reports a cancelled or failed pipe; the writer's error says why it stopped.
+        throw writerFailure ?? err;
       } finally {
         clearInterval(heartbeat);
         abort.abort();
+        await writer.end(failed);
       }
     },
   };
